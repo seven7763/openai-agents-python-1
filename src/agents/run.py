@@ -77,6 +77,8 @@ from .run_internal.error_handlers import (
 from .run_internal.items import (
     copy_input_items,
     normalize_resumed_input,
+    reconcile_nested_history_owned_input_after_rewrite,
+    strip_nested_history_input_tokens,
 )
 from .run_internal.oai_conversation import OpenAIServerConversationTracker
 from .run_internal.prompt_cache_key import PromptCacheKeyResolver
@@ -104,6 +106,7 @@ from .run_internal.run_steps import (
 from .run_internal.session_persistence import (
     persist_session_items_for_guardrail_trip,
     prepare_input_with_session,
+    reconcile_nested_history_owned_session_item_refs,
     resumed_turn_items,
     save_result_to_session,
     save_resumed_turn_items,
@@ -697,6 +700,10 @@ class AgentRunner:
                         finalized_result._generated_prompt_cache_key = (
                             run_state._generated_prompt_cache_key
                         )
+                        finalized_result._nested_history_owned_session_item_refs = list(
+                            run_state._nested_history_owned_session_item_refs
+                        )
+                    finalized_result._prepare_nested_history_public_input()
                     completed_result = finalized_result
                     return finalized_result
 
@@ -804,17 +811,32 @@ class AgentRunner:
 
                     current_bindings = bind_public_agent(current_agent)
                     execution_agent = current_bindings.execution_agent
+                    input_before_sandbox = copy_input_items(original_input)
                     prepared_sandbox = await sandbox_runtime.prepare_agent(
                         current_agent=current_agent,
-                        current_input=original_input,
+                        current_input=(
+                            strip_nested_history_input_tokens(original_input)
+                            if sandbox_runtime.enabled
+                            else original_input
+                        ),
                         context_wrapper=context_wrapper,
                         is_resumed_state=resuming_turn,
                     )
                     current_bindings = prepared_sandbox.bindings
                     execution_agent = current_bindings.execution_agent
-                    original_input = copy_input_items(prepared_sandbox.input)
+                    if run_state is not None:
+                        (
+                            original_input,
+                            run_state._nested_history_owned_session_item_refs,
+                        ) = reconcile_nested_history_owned_input_after_rewrite(
+                            input_before_sandbox,
+                            prepared_sandbox.input,
+                            run_state._nested_history_owned_session_item_refs,
+                        )
+                    else:
+                        original_input = copy_input_items(prepared_sandbox.input)
                     if starting_input is not None and not isinstance(starting_input, RunState):
-                        starting_input = copy_input_items(prepared_sandbox.input)
+                        starting_input = copy_input_items(original_input)
                     if run_state is not None:
                         run_state._original_input = copy_input_items(original_input)
 
@@ -870,6 +892,15 @@ class AgentRunner:
                             generated_items, turn_session_items = resumed_turn_items(turn_result)
                             session_items.extend(turn_session_items)
                             if run_state is not None:
+                                if turn_result.nested_history_owned_items is not None:
+                                    run_state._nested_history_owned_session_item_refs = (
+                                        reconcile_nested_history_owned_session_item_refs(
+                                            session_items,
+                                            run_state._nested_history_owned_session_item_refs,
+                                            turn_result.original_input,
+                                            turn_result.nested_history_owned_items,
+                                        )
+                                    )
                                 update_run_state_after_resume(
                                     run_state,
                                     turn_result=turn_result,
@@ -1290,6 +1321,15 @@ class AgentRunner:
                     # Accumulate unfiltered items for observability.
                     turn_session_items = session_items_for_turn(turn_result)
                     session_items.extend(turn_session_items)
+                    if run_state is not None and turn_result.nested_history_owned_items is not None:
+                        run_state._nested_history_owned_session_item_refs = (
+                            reconcile_nested_history_owned_session_item_refs(
+                                session_items,
+                                run_state._nested_history_owned_session_item_refs,
+                                turn_result.original_input,
+                                turn_result.nested_history_owned_items,
+                            )
+                        )
                     if server_conversation_tracker is not None:
                         pending_server_items = list(turn_result.new_step_items)
                         server_conversation_tracker.track_server_items(turn_result.model_response)

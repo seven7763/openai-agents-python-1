@@ -5,9 +5,12 @@ for synthetic run items or IDs used during tool execution. Internal use only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
+from uuid import uuid4
 
 from openai.types.responses import ResponseFunctionToolCall
 from pydantic import BaseModel
@@ -31,6 +34,8 @@ _TOOL_CALL_TO_OUTPUT_TYPE: dict[str, str] = {
 }
 
 __all__ = [
+    "NestedHistoryOwnedItemRef",
+    "NestedHistoryOwnedItem",
     "ReasoningItemIdPolicy",
     "REJECTION_MESSAGE",
     "TOOL_CALL_SESSION_DESCRIPTION_KEY",
@@ -44,6 +49,19 @@ __all__ = [
     "normalize_input_items_for_api",
     "normalize_resumed_input",
     "fingerprint_input_item",
+    "digest_input_item",
+    "mark_nested_history_input_item",
+    "mark_nested_history_run_item",
+    "nested_history_input_item_token",
+    "nested_history_run_item_token",
+    "reconcile_nested_history_owned_input_after_rewrite",
+    "strip_nested_history_input_item_token",
+    "strip_nested_history_input_tokens",
+    "filter_nested_history_owned_item_refs_for_input",
+    "filter_nested_history_owned_item_refs_for_public_input",
+    "prepare_nested_history_public_input",
+    "rebase_nested_history_owned_item_refs",
+    "resolve_nested_history_owned_item_indexes",
     "deduplicate_input_items",
     "deduplicate_input_items_preferring_latest",
     "strip_internal_input_item_metadata",
@@ -53,6 +71,39 @@ __all__ = [
     "extract_mcp_request_id",
     "extract_mcp_request_id_from_run",
 ]
+
+
+_NESTED_HISTORY_TOKEN_KEY = "_agents_nested_history_token"
+_NESTED_HISTORY_TOKEN_ATTR = "_agents_nested_history_token"
+
+
+@dataclass(frozen=True)
+class NestedHistoryOwnedItem:
+    """A run item and the exact nested-input occurrence that represents it."""
+
+    run_item: RunItem | None
+    token: str
+    digest: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.run_item is not None:
+            mark_nested_history_run_item(self.run_item, self.token)
+
+
+@dataclass(frozen=True)
+class NestedHistoryOwnedItemRef:
+    """Durable coordinates plus the live object for one owned session occurrence."""
+
+    session_index: int
+    digest: str
+    input_index: int
+    token: str
+    run_item: RunItem | None = field(default=None, compare=False, repr=False)
+    input_item: TResponseInputItem | None = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.run_item is not None:
+            mark_nested_history_run_item(self.run_item, self.token)
 
 
 ReasoningItemIdPolicy = Literal["preserve", "omit"]
@@ -222,7 +273,14 @@ def normalize_resumed_input(
 ) -> str | list[TResponseInputItem]:
     """Normalize resumed list inputs and drop orphan tool calls."""
     if isinstance(raw_input, list):
+        tokens = [nested_history_input_item_token(item) for item in raw_input]
         normalized = normalize_input_items_for_api(raw_input)
+        for index, token in enumerate(tokens):
+            if token is None:
+                continue
+            marked = mark_nested_history_input_item(normalized[index], token=token)
+            if marked is not None:
+                normalized[index] = marked[0]
         return drop_orphan_function_calls(normalized)
     return raw_input
 
@@ -265,6 +323,310 @@ def fingerprint_input_item(item: Any, *, ignore_ids_for_matching: bool = False) 
         return None
 
 
+def digest_input_item(item: Any) -> str | None:
+    """Return a fixed-size digest of an input item for durable occurrence tracking."""
+    coerced = _coerce_to_dict(item)
+    if coerced is not None:
+        coerced = cast(
+            dict[str, Any],
+            strip_internal_input_item_metadata(cast(TResponseInputItem, coerced)),
+        )
+        if coerced.get("role") == "assistant" and coerced.get("status") in {None, "completed"}:
+            coerced.pop("status", None)
+        item = coerced
+
+    fingerprint = fingerprint_input_item(item)
+    if fingerprint is None:
+        return None
+    return hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+
+
+def mark_nested_history_input_item(
+    item: TResponseInputItem,
+    *,
+    token: str | None = None,
+) -> tuple[TResponseInputItem, str] | None:
+    """Copy a mapping input item and attach an SDK-only occurrence token."""
+    if not isinstance(item, dict):
+        return None
+    token = token or uuid4().hex
+    marked = dict(item)
+    marked[_NESTED_HISTORY_TOKEN_KEY] = token
+    return cast(TResponseInputItem, marked), token
+
+
+def nested_history_input_item_token(item: Any) -> str | None:
+    """Return the SDK-only nested-history occurrence token, if present."""
+    token = item.get(_NESTED_HISTORY_TOKEN_KEY) if isinstance(item, dict) else None
+    return token if isinstance(token, str) and token else None
+
+
+def strip_nested_history_input_item_token(item: TResponseInputItem) -> TResponseInputItem:
+    """Copy an input mapping without its SDK-only nested-history occurrence token."""
+    if not isinstance(item, dict) or _NESTED_HISTORY_TOKEN_KEY not in item:
+        return item
+    cleaned = dict(item)
+    cleaned.pop(_NESTED_HISTORY_TOKEN_KEY, None)
+    return cast(TResponseInputItem, cleaned)
+
+
+def strip_nested_history_input_tokens(
+    input: str | Sequence[TResponseInputItem],
+) -> str | list[TResponseInputItem]:
+    """Return input without SDK-only nested-history occurrence tokens."""
+    if isinstance(input, str):
+        return input
+    return [strip_nested_history_input_item_token(item) for item in input]
+
+
+def mark_nested_history_run_item(run_item: RunItem, token: str) -> None:
+    """Attach the nested-history occurrence token to its source run item."""
+    setattr(run_item, _NESTED_HISTORY_TOKEN_ATTR, token)
+
+
+def nested_history_run_item_token(run_item: RunItem) -> str | None:
+    """Return the SDK-only nested-history token attached to a run item."""
+    token = getattr(run_item, _NESTED_HISTORY_TOKEN_ATTR, None)
+    return token if isinstance(token, str) and token else None
+
+
+def filter_nested_history_owned_item_refs_for_input(
+    input: str | Sequence[TResponseInputItem],
+    owned_item_refs: Sequence[NestedHistoryOwnedItemRef],
+) -> list[NestedHistoryOwnedItemRef]:
+    """Keep only ownership represented by exact occurrences in the current input."""
+    if isinstance(input, str) or not owned_item_refs:
+        return []
+
+    available: dict[str, list[tuple[int, str | None]]] = {}
+    for index, item in enumerate(input):
+        token = nested_history_input_item_token(item)
+        if token is not None:
+            available.setdefault(token, []).append((index, digest_input_item(item)))
+
+    retained: list[NestedHistoryOwnedItemRef] = []
+    used_input_indexes: set[int] = set()
+    for item_ref in owned_item_refs:
+        occurrences = available.get(item_ref.token, [])
+        occurrence = next(
+            (
+                candidate
+                for candidate in occurrences
+                if candidate[0] == item_ref.input_index
+                and candidate[0] not in used_input_indexes
+                and candidate[1] == item_ref.digest
+            ),
+            None,
+        ) or next(
+            (
+                candidate
+                for candidate in occurrences
+                if candidate[0] not in used_input_indexes and candidate[1] == item_ref.digest
+            ),
+            None,
+        )
+        if occurrence is None:
+            continue
+        used_input_indexes.add(occurrence[0])
+        retained.append(replace(item_ref, input_index=occurrence[0]))
+    return retained
+
+
+def prepare_nested_history_public_input(
+    input: str | Sequence[TResponseInputItem],
+    owned_item_refs: Sequence[NestedHistoryOwnedItemRef],
+) -> tuple[str | list[TResponseInputItem], list[NestedHistoryOwnedItemRef]]:
+    """Strip private tokens and bind refs to the clean public input objects."""
+    if isinstance(input, str):
+        return input, []
+
+    retained_refs = filter_nested_history_owned_item_refs_for_input(input, owned_item_refs)
+    public_input = [strip_nested_history_input_item_token(item) for item in input]
+    bound_refs: list[NestedHistoryOwnedItemRef] = []
+    for item_ref in retained_refs:
+        if item_ref.input_index >= len(public_input):
+            continue
+        public_item = public_input[item_ref.input_index]
+        if digest_input_item(public_item) != item_ref.digest:
+            continue
+        bound_refs.append(replace(item_ref, input_item=public_item))
+    return public_input, bound_refs
+
+
+def filter_nested_history_owned_item_refs_for_public_input(
+    input: str | Sequence[TResponseInputItem],
+    owned_item_refs: Sequence[NestedHistoryOwnedItemRef],
+) -> list[NestedHistoryOwnedItemRef]:
+    """Keep refs whose exact clean public input objects still survive."""
+    if isinstance(input, str) or not owned_item_refs:
+        return []
+    if all(item_ref.input_item is None for item_ref in owned_item_refs):
+        return filter_nested_history_owned_item_refs_for_input(input, owned_item_refs)
+
+    retained: list[NestedHistoryOwnedItemRef] = []
+    used_indexes: set[int] = set()
+    for item_ref in owned_item_refs:
+        if item_ref.input_item is None:
+            continue
+        input_index = next(
+            (
+                index
+                for index, item in enumerate(input)
+                if index not in used_indexes
+                and item is item_ref.input_item
+                and digest_input_item(item) == item_ref.digest
+            ),
+            None,
+        )
+        if input_index is None:
+            continue
+        used_indexes.add(input_index)
+        retained.append(replace(item_ref, input_index=input_index))
+    return retained
+
+
+def reconcile_nested_history_owned_input_after_rewrite(
+    previous_input: str | Sequence[TResponseInputItem],
+    rewritten_input: str | Sequence[TResponseInputItem],
+    owned_item_refs: Sequence[NestedHistoryOwnedItemRef],
+) -> tuple[str | list[TResponseInputItem], list[NestedHistoryOwnedItemRef]]:
+    """Restore private provenance after an unambiguous metadata-neutral input rewrite."""
+    if isinstance(rewritten_input, str) or not owned_item_refs:
+        return (
+            rewritten_input if isinstance(rewritten_input, str) else list(rewritten_input),
+            [],
+        )
+    if isinstance(previous_input, str):
+        return list(rewritten_input), []
+
+    rewritten = list(rewritten_input)
+    previous_digests = [digest_input_item(item) for item in previous_input]
+    rewritten_digests = [digest_input_item(item) for item in rewritten]
+    recoverable_ref_counts: dict[str, int] = {}
+    for item_ref in owned_item_refs:
+        if any(
+            nested_history_input_item_token(item) == item_ref.token
+            and previous_digests[index] == item_ref.digest
+            for index, item in enumerate(previous_input)
+        ):
+            recoverable_ref_counts[item_ref.digest] = (
+                recoverable_ref_counts.get(item_ref.digest, 0) + 1
+            )
+    used_indexes: set[int] = set()
+    retained: list[NestedHistoryOwnedItemRef] = []
+
+    for item_ref in owned_item_refs:
+        token_match = next(
+            (
+                index
+                for index, item in enumerate(rewritten)
+                if index not in used_indexes
+                and nested_history_input_item_token(item) == item_ref.token
+                and rewritten_digests[index] == item_ref.digest
+            ),
+            None,
+        )
+        if token_match is not None:
+            used_indexes.add(token_match)
+            retained.append(replace(item_ref, input_index=token_match))
+            continue
+
+        previous_match = next(
+            (
+                index
+                for index, item in enumerate(previous_input)
+                if nested_history_input_item_token(item) == item_ref.token
+                and previous_digests[index] == item_ref.digest
+            ),
+            None,
+        )
+        candidate_indexes = [
+            index
+            for index, digest in enumerate(rewritten_digests)
+            if index not in used_indexes and digest == item_ref.digest
+        ]
+        previous_count = previous_digests.count(item_ref.digest)
+        rewritten_count = rewritten_digests.count(item_ref.digest)
+        all_equal_occurrences_owned = (
+            previous_count == rewritten_count == recoverable_ref_counts.get(item_ref.digest, 0)
+        )
+        if (
+            previous_match is None
+            or not candidate_indexes
+            or not ((previous_count == 1 and rewritten_count == 1) or all_equal_occurrences_owned)
+        ):
+            continue
+
+        candidate_index = candidate_indexes[0]
+        marked = mark_nested_history_input_item(
+            rewritten[candidate_index],
+            token=item_ref.token,
+        )
+        if marked is None:
+            continue
+        rewritten[candidate_index] = marked[0]
+        used_indexes.add(candidate_index)
+        retained.append(replace(item_ref, input_index=candidate_index))
+
+    return rewritten, retained
+
+
+def resolve_nested_history_owned_item_indexes(
+    run_items: Sequence[RunItem],
+    owned_item_refs: Sequence[NestedHistoryOwnedItemRef],
+) -> set[int]:
+    """Resolve ownership references without dropping a different item after list mutation."""
+    if not owned_item_refs:
+        return set()
+
+    resolved: set[int] = set()
+
+    for item_ref in owned_item_refs:
+        candidate_indexes: list[int] = []
+        if 0 <= item_ref.session_index < len(run_items):
+            candidate_indexes.append(item_ref.session_index)
+        candidate_indexes.extend(
+            index
+            for index, item in enumerate(run_items)
+            if index != item_ref.session_index
+            and nested_history_run_item_token(item) == item_ref.token
+        )
+        for index in candidate_indexes:
+            if (
+                index in resolved
+                or nested_history_run_item_token(run_items[index]) != item_ref.token
+            ):
+                continue
+            input_item = run_item_to_input_item(run_items[index])
+            if input_item is not None and digest_input_item(input_item) == item_ref.digest:
+                resolved.add(index)
+                break
+
+    return resolved
+
+
+def rebase_nested_history_owned_item_refs(
+    input: str | Sequence[TResponseInputItem],
+    run_items: Sequence[RunItem],
+    owned_item_refs: Sequence[NestedHistoryOwnedItemRef],
+) -> list[NestedHistoryOwnedItemRef]:
+    """Rebase surviving ownership onto exact live input and session occurrences."""
+    retained_refs = filter_nested_history_owned_item_refs_for_input(input, owned_item_refs)
+    rebased: list[NestedHistoryOwnedItemRef] = []
+    used_indexes: set[int] = set()
+    for item_ref in retained_refs:
+        for index, run_item in enumerate(run_items):
+            if index in used_indexes or nested_history_run_item_token(run_item) != item_ref.token:
+                continue
+            input_item = run_item_to_input_item(run_item)
+            if input_item is None or digest_input_item(input_item) != item_ref.digest:
+                continue
+            used_indexes.add(index)
+            rebased.append(replace(item_ref, session_index=index, run_item=run_item))
+            break
+    return rebased
+
+
 def _dedupe_key(item: TResponseInputItem) -> str | None:
     """Return a stable identity key when items carry explicit identifiers."""
     payload = _coerce_to_dict(item)
@@ -302,6 +664,7 @@ def strip_internal_input_item_metadata(item: TResponseInputItem) -> TResponseInp
     cleaned = dict(item)
     cleaned.pop(TOOL_CALL_SESSION_DESCRIPTION_KEY, None)
     cleaned.pop(TOOL_CALL_SESSION_TITLE_KEY, None)
+    cleaned.pop(_NESTED_HISTORY_TOKEN_KEY, None)
     return cast(TResponseInputItem, cleaned)
 
 

@@ -12,6 +12,7 @@ from ..items import (
 )
 
 if TYPE_CHECKING:
+    from ..run_internal.items import NestedHistoryOwnedItem
     from . import HandoffHistoryMapper, HandoffInputData
 
 __all__ = [
@@ -83,41 +84,153 @@ def nest_handoff_history(
 ) -> HandoffInputData:
     """Summarize the previous transcript for the next agent."""
 
-    normalized_history = _normalize_input_history(handoff_input_data.input_history)
-    flattened_history = _flatten_nested_history_messages(normalized_history)
+    nested, _ = _nest_handoff_history_with_provenance(
+        handoff_input_data,
+        history_mapper=history_mapper,
+    )
+    return nested
 
-    # Convert items to plain inputs for the transcript summary.
-    pre_items_as_inputs: list[TResponseInputItem] = []
-    filtered_pre_items: list[RunItem] = []
+
+def _nest_handoff_history_with_provenance(
+    handoff_input_data: HandoffInputData,
+    *,
+    history_mapper: HandoffHistoryMapper | None = None,
+) -> tuple[HandoffInputData, tuple[NestedHistoryOwnedItem, ...]]:
+    """Return nested input and exact provenance for items moved into default history."""
+
+    normalized_history = _normalize_input_history(handoff_input_data.input_history)
+    flattened_history = [
+        _strip_transcript_item_metadata(item)
+        for item in _flatten_nested_history_messages(normalized_history)
+    ]
+
+    # Partition items between summary segments and lossless model input while retaining order.
+    normalized_pre_items: list[tuple[TResponseInputItem, bool, RunItem]] = []
     for run_item in handoff_input_data.pre_handoff_items:
         if isinstance(run_item, ToolApprovalItem):
             continue
         plain_input = _run_item_to_plain_input(run_item)
-        pre_items_as_inputs.append(plain_input)
-        if _should_forward_pre_item(plain_input):
-            filtered_pre_items.append(run_item)
+        forward_verbatim = _should_forward_pre_item(plain_input)
+        normalized_pre_items.append((plain_input, forward_verbatim, run_item))
 
-    new_items_as_inputs: list[TResponseInputItem] = []
-    filtered_input_items: list[RunItem] = []
+    normalized_new_items: list[tuple[TResponseInputItem, bool, RunItem]] = []
     for run_item in handoff_input_data.new_items:
         if isinstance(run_item, ToolApprovalItem):
             continue
         plain_input = _run_item_to_plain_input(run_item)
-        new_items_as_inputs.append(plain_input)
-        if _should_forward_new_item(plain_input):
-            filtered_input_items.append(run_item)
+        forward_verbatim = _should_forward_new_item(plain_input)
+        normalized_new_items.append((plain_input, forward_verbatim, run_item))
 
-    transcript = flattened_history + pre_items_as_inputs + new_items_as_inputs
+    normalized_items = normalized_pre_items + normalized_new_items
 
-    mapper = history_mapper or default_handoff_history_mapper
-    history_items = mapper(transcript)
+    if history_mapper is not None:
+        transcript = flattened_history + [item for item, _, _ in normalized_items]
+        history_items = history_mapper(transcript)
+    else:
+        history_items = _build_ordered_default_history(flattened_history, normalized_items)
 
-    return handoff_input_data.clone(
-        input_history=tuple(deepcopy(item) for item in history_items),
-        pre_handoff_items=tuple(filtered_pre_items),
-        # new_items stays unchanged for session history.
-        input_items=tuple(filtered_input_items),
+    owned_items_by_input_id = (
+        {
+            id(input_item): run_item
+            for input_item, forward_verbatim, run_item in normalized_items
+            if forward_verbatim
+        }
+        if history_mapper is None
+        else {}
     )
+    from ..run_internal.items import (
+        mark_nested_history_input_item,
+        mark_nested_history_run_item,
+        nested_history_run_item_token,
+    )
+
+    copied_history: list[TResponseInputItem] = []
+    for item in history_items:
+        copied_item = deepcopy(item)
+        if owned_item := owned_items_by_input_id.get(id(item)):
+            marked_item = mark_nested_history_input_item(
+                copied_item,
+                token=nested_history_run_item_token(owned_item),
+            )
+            if marked_item is not None:
+                copied_item, token = marked_item
+                mark_nested_history_run_item(owned_item, token)
+        copied_history.append(copied_item)
+
+    nested = handoff_input_data.clone(
+        input_history=tuple(copied_history),
+        pre_handoff_items=(),
+        # The mapped history is the exact model input. New items stay unchanged for session
+        # history.
+        input_items=(),
+    )
+
+    return (
+        nested,
+        _get_nested_history_owned_items(nested),
+    )
+
+
+def _get_nested_history_owned_items(
+    handoff_input_data: HandoffInputData,
+) -> tuple[NestedHistoryOwnedItem, ...]:
+    """Return ownership whose exact nested input occurrences survived filter composition."""
+    from ..run_internal.items import (
+        NestedHistoryOwnedItem,
+        digest_input_item,
+        nested_history_input_item_token,
+        nested_history_run_item_token,
+        run_item_to_input_item,
+    )
+
+    if isinstance(handoff_input_data.input_history, str):
+        return ()
+
+    owned_tokens = {
+        token
+        for input_item in handoff_input_data.input_history
+        if (token := nested_history_input_item_token(input_item)) is not None
+    }
+    current_items_by_token: dict[str, list[RunItem]] = {}
+    for source_run_item in (
+        *handoff_input_data.pre_handoff_items,
+        *handoff_input_data.new_items,
+    ):
+        token = nested_history_run_item_token(source_run_item)
+        if token is not None and token in owned_tokens:
+            current_items_by_token.setdefault(token, []).append(source_run_item)
+
+    retained: list[NestedHistoryOwnedItem] = []
+    used_candidate_indexes: dict[str, set[int]] = {}
+    for input_item in handoff_input_data.input_history:
+        token = nested_history_input_item_token(input_item)
+        if token is None:
+            continue
+        input_digest = digest_input_item(input_item)
+        if input_digest is None:
+            continue
+
+        candidates = current_items_by_token.get(token, [])
+        used_indexes = used_candidate_indexes.setdefault(token, set())
+        candidate_index = next(
+            (
+                index
+                for index, candidate in enumerate(candidates)
+                if index not in used_indexes
+                and (canonical_item := run_item_to_input_item(candidate)) is not None
+                and digest_input_item(canonical_item) == input_digest
+            ),
+            None,
+        )
+        owned_run_item: RunItem | None = (
+            candidates[candidate_index] if candidate_index is not None else None
+        )
+        if candidate_index is not None:
+            used_indexes.add(candidate_index)
+        retained.append(
+            NestedHistoryOwnedItem(run_item=owned_run_item, token=token, digest=input_digest)
+        )
+    return tuple(retained)
 
 
 def default_handoff_history_mapper(
@@ -138,7 +251,34 @@ def _normalize_input_history(
 
 
 def _run_item_to_plain_input(run_item: RunItem) -> TResponseInputItem:
-    return deepcopy(run_item.to_input_item())
+    from ..run_internal.items import run_item_to_input_item
+
+    input_item = run_item_to_input_item(run_item)
+    if input_item is None:
+        raise TypeError(f"Unsupported nested handoff run item: {run_item.type}")
+    return deepcopy(input_item)
+
+
+def _build_ordered_default_history(
+    flattened_history: list[TResponseInputItem],
+    normalized_items: list[tuple[TResponseInputItem, bool, RunItem]],
+) -> list[TResponseInputItem]:
+    history_items: list[TResponseInputItem] = []
+    pending_summary = list(flattened_history)
+
+    for plain_input, forward_verbatim, _ in normalized_items:
+        if not forward_verbatim:
+            pending_summary.append(plain_input)
+            continue
+        if pending_summary or not history_items:
+            history_items.extend(default_handoff_history_mapper(pending_summary))
+            pending_summary = []
+        history_items.append(plain_input)
+
+    if pending_summary or not history_items:
+        history_items.extend(default_handoff_history_mapper(pending_summary))
+
+    return history_items
 
 
 def _build_summary_message(transcript: list[TResponseInputItem]) -> TResponseInputItem:
@@ -167,6 +307,7 @@ def _build_summary_message(transcript: list[TResponseInputItem]) -> TResponseInp
 
 
 def _format_transcript_item(item: TResponseInputItem) -> str:
+    item = _strip_transcript_item_metadata(item)
     role = item.get("role")
     if isinstance(role, str):
         content = item.get("content")
@@ -334,7 +475,7 @@ def _parse_summary_json_item(value: str) -> TResponseInputItem | None:
     if not isinstance(parsed, dict):
         return None
     parsed.pop("provider_data", None)
-    return cast(TResponseInputItem, parsed)
+    return _strip_transcript_item_metadata(cast(TResponseInputItem, parsed))
 
 
 def _parse_legacy_typed_item(item_type: str, content: str) -> TResponseInputItem | None:
@@ -348,7 +489,14 @@ def _parse_legacy_typed_item(item_type: str, content: str) -> TResponseInputItem
         return None
     parsed.pop("provider_data", None)
     parsed["type"] = item_type
-    return cast(TResponseInputItem, parsed)
+    return _strip_transcript_item_metadata(cast(TResponseInputItem, parsed))
+
+
+def _strip_transcript_item_metadata(item: TResponseInputItem) -> TResponseInputItem:
+    """Remove SDK-only fields before nested transcript formatting or replay."""
+    from ..run_internal.items import strip_internal_input_item_metadata
+
+    return strip_internal_input_item_metadata(item)
 
 
 def _split_role_and_name(role_text: str) -> tuple[str, str | None]:

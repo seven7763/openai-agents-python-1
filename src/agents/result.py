@@ -30,7 +30,15 @@ from .items import (
 )
 from .logger import logger
 from .run_context import RunContextWrapper
-from .run_internal.items import run_items_to_input_items
+from .run_internal.items import (
+    NestedHistoryOwnedItemRef,
+    filter_nested_history_owned_item_refs_for_public_input,
+    prepare_nested_history_public_input,
+    rebase_nested_history_owned_item_refs,
+    resolve_nested_history_owned_item_indexes,
+    run_items_to_input_items,
+    strip_nested_history_input_item_token,
+)
 from .run_internal.run_steps import (
     NextStepInterruption,
     ProcessedResponse,
@@ -88,6 +96,11 @@ def _populate_state_from_result(
     else:
         state._generated_items = result.new_items
     state._session_items = list(result.new_items)
+    state._nested_history_owned_session_item_refs = rebase_nested_history_owned_item_refs(
+        state._original_input,
+        state._session_items,
+        getattr(result, "_nested_history_owned_session_item_refs", []),
+    )
     state._model_responses = result.raw_responses
     state._input_guardrail_results = result.input_guardrail_results
     state._output_guardrail_results = result.output_guardrail_results
@@ -127,6 +140,26 @@ def _populate_state_from_result(
 ToInputListMode = Literal["preserve_all", "normalized"]
 
 
+def _preserve_all_session_items(
+    result: RunResultBase,
+    reasoning_item_id_policy: Literal["preserve", "omit"] | None,
+) -> list[TResponseInputItem]:
+    """Avoid replaying session items already moved into ordered nested history."""
+    retained_refs = filter_nested_history_owned_item_refs_for_public_input(
+        result.input,
+        getattr(result, "_nested_history_owned_session_item_refs", []),
+    )
+    excluded = resolve_nested_history_owned_item_indexes(
+        result.new_items,
+        retained_refs,
+    )
+    if not excluded:
+        return run_items_to_input_items(result.new_items, reasoning_item_id_policy)
+
+    filtered_items = [item for index, item in enumerate(result.new_items) if index not in excluded]
+    return run_items_to_input_items(filtered_items, reasoning_item_id_policy)
+
+
 def _input_items_for_result(
     result: RunResultBase,
     *,
@@ -139,11 +172,11 @@ def _input_items_for_result(
     the canonical continuation input when handoff filtering rewrote model history, otherwise it
     falls back to the same converted history.
     """
-    session_items = run_items_to_input_items(result.new_items, reasoning_item_id_policy)
     if mode == "preserve_all":
-        return session_items
+        return _preserve_all_session_items(result, reasoning_item_id_policy)
     if mode != "normalized":
         raise ValueError(f"Unsupported to_input_list mode: {mode}")
+    session_items = run_items_to_input_items(result.new_items, reasoning_item_id_policy)
     if not getattr(result, "_replay_from_model_input_items", False):
         # Most runs never rewrite continuation history, so normalized stays identical to the
         # historical preserve-all view unless the runner explicitly marked a divergence.
@@ -213,6 +246,14 @@ class RunResultBase(abc.ABC):
     This is only set when the runner preserved extra session history items that should not be
     replayed into the next local run, such as nested handoff history or filtered handoff input.
     """
+    _nested_history_owned_session_item_refs: list[NestedHistoryOwnedItemRef] = field(
+        default_factory=list,
+        init=False,
+        repr=False,
+    )
+    """Session item occurrences already represented verbatim in SDK-default nested history."""
+    _nested_history_public_input_prepared: bool = field(default=False, init=False, repr=False)
+    """Whether SDK-only provenance has been removed from the completed public input."""
     _sandbox_resume_state: dict[str, object] | None = field(default=None, init=False, repr=False)
     """Serialized sandbox session state captured during the run."""
     _sandbox_session: BaseSandboxSession | None = field(default=None, init=False, repr=False)
@@ -284,6 +325,18 @@ class RunResultBase(abc.ABC):
 
         return cast(T, self.final_output)
 
+    def _prepare_nested_history_public_input(self) -> None:
+        """Remove private provenance while retaining exact public-object ownership."""
+        if self._nested_history_public_input_prepared:
+            return
+        self.input, self._nested_history_owned_session_item_refs = (
+            prepare_nested_history_public_input(
+                self.input,
+                self._nested_history_owned_session_item_refs,
+            )
+        )
+        self._nested_history_public_input_prepared = True
+
     def to_input_list(
         self,
         *,
@@ -295,7 +348,11 @@ class RunResultBase(abc.ABC):
         full plain-item history. ``mode="normalized"`` prefers the canonical continuation input
         when handoff filtering rewrote model history, while remaining identical for ordinary runs.
         """
-        original_items: list[TResponseInputItem] = ItemHelpers.input_to_new_input_list(self.input)
+        self._prepare_nested_history_public_input()
+        original_items = [
+            strip_nested_history_input_item_token(item)
+            for item in ItemHelpers.input_to_new_input_list(self.input)
+        ]
         reasoning_item_id_policy = getattr(self, "_reasoning_item_id_policy", None)
         replay_items = _input_items_for_result(
             self,

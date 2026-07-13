@@ -60,7 +60,14 @@ from agents.items import (
 )
 from agents.run_context import RunContextWrapper
 from agents.run_internal.agent_runner_helpers import resolve_trace_settings
-from agents.run_internal.items import run_items_to_input_items
+from agents.run_internal.items import (
+    NestedHistoryOwnedItemRef,
+    digest_input_item,
+    mark_nested_history_input_item,
+    nested_history_input_item_token,
+    run_item_to_input_item,
+    run_items_to_input_items,
+)
 from agents.run_internal.run_loop import (
     NextStepInterruption,
     ProcessedResponse,
@@ -1810,7 +1817,7 @@ class TestSerializationRoundTrip:
         serialized = json.loads(str_data)
         new_state = await RunState.from_string(agent, str_data)
 
-        assert serialized["$schemaVersion"] == "1.12"
+        assert serialized["$schemaVersion"] == "1.13"
         assert serialized["context"]["usage"]["input_tokens_details"] == [
             {"cached_tokens": 3, "cache_write_tokens": 7}
         ]
@@ -4989,6 +4996,7 @@ class TestRunStateSerializationEdgeCases:
                 "1.9",
                 "1.10",
                 "1.11",
+                "1.12",
                 CURRENT_SCHEMA_VERSION,
             }
         )
@@ -4998,6 +5006,61 @@ class TestRunStateSerializationEdgeCases:
         assert frozenset(SCHEMA_VERSION_SUMMARIES) == SUPPORTED_SCHEMA_VERSIONS
         assert CURRENT_SCHEMA_VERSION in SCHEMA_VERSION_SUMMARIES
         assert all(summary.strip() for summary in SCHEMA_VERSION_SUMMARIES.values())
+
+    @pytest.mark.asyncio
+    async def test_nested_history_ownership_round_trips_and_defaults_for_schema_1_12(self):
+        """New snapshots persist ownership while released 1.12 snapshots default safely."""
+        agent = Agent(name="TestAgent")
+        message_item = MessageOutputItem(agent=agent, raw_item=make_message_output(text="owned"))
+        input_item = run_item_to_input_item(message_item)
+        assert input_item is not None
+        marked = mark_nested_history_input_item(input_item, token="owned-token")
+        assert marked is not None
+        marked_input, token = marked
+        digest = digest_input_item(input_item)
+        assert digest is not None
+        state: RunState[Any] = make_state(
+            agent,
+            context=RunContextWrapper(context={}),
+            original_input=[marked_input],
+        )
+        state._session_items = [message_item]
+        state._generated_items = [message_item]
+        item_ref = NestedHistoryOwnedItemRef(
+            session_index=0,
+            digest=digest,
+            input_index=0,
+            token=token,
+            run_item=message_item,
+        )
+        state._nested_history_owned_session_item_refs = [item_ref]
+
+        serialized = state.to_json()
+        restored = await RunState.from_json(agent, serialized)
+
+        assert serialized["nested_history_owned_session_item_refs"] == [
+            {
+                "index": 0,
+                "digest": digest,
+                "input_index": 0,
+                "token": token,
+            }
+        ]
+        assert serialized["generated_session_item_indexes"] == [0]
+        assert all(
+            nested_history_input_item_token(item) is None for item in serialized["original_input"]
+        )
+        assert restored._nested_history_owned_session_item_refs == [item_ref]
+        assert restored._generated_items[0] is restored._session_items[0]
+        assert isinstance(restored._original_input, list)
+        assert nested_history_input_item_token(restored._original_input[0]) == token
+
+        serialized["$schemaVersion"] = "1.12"
+        serialized.pop("nested_history_owned_session_item_refs")
+        serialized.pop("generated_session_item_indexes")
+        restored_1_12 = await RunState.from_json(agent, serialized)
+
+        assert restored_1_12._nested_history_owned_session_item_refs == []
 
     @pytest.mark.asyncio
     async def test_from_json_accepts_schema_version_1_5_without_sandbox_payload(self):

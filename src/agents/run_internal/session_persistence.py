@@ -25,12 +25,18 @@ from ..memory import (
 from ..memory.openai_conversations_session import OpenAIConversationsSession
 from ..run_state import RunState
 from .items import (
+    NestedHistoryOwnedItem,
+    NestedHistoryOwnedItemRef,
     ReasoningItemIdPolicy,
     copy_input_items,
     deduplicate_input_items_preferring_latest,
+    digest_input_item,
     drop_orphan_function_calls,
     ensure_input_item_format,
+    filter_nested_history_owned_item_refs_for_input,
     fingerprint_input_item,
+    nested_history_input_item_token,
+    nested_history_run_item_token,
     normalize_input_items_for_api,
     run_item_to_input_item,
     strip_internal_input_item_metadata,
@@ -41,6 +47,8 @@ from .run_steps import SingleStepResult
 __all__ = [
     "prepare_input_with_session",
     "persist_session_items_for_guardrail_trip",
+    "reconcile_nested_history_owned_session_item_refs",
+    "resolve_nested_history_owned_session_item_refs",
     "session_items_for_turn",
     "resumed_turn_items",
     "save_result_to_session",
@@ -49,6 +57,103 @@ __all__ = [
     "rewind_session_items",
     "wait_for_session_cleanup",
 ]
+
+
+def resolve_nested_history_owned_session_item_refs(
+    session_items: Sequence[RunItem],
+    current_input: str | Sequence[TResponseInputItem],
+    history_owned_items: Sequence[NestedHistoryOwnedItem],
+) -> list[NestedHistoryOwnedItemRef]:
+    """Locate explicitly owned nested-history occurrences in full session history."""
+    if not history_owned_items or isinstance(current_input, str):
+        return []
+
+    input_occurrences: dict[str, list[tuple[int, str | None]]] = {}
+    for index, item in enumerate(current_input):
+        token = nested_history_input_item_token(item)
+        if token is not None:
+            input_occurrences.setdefault(token, []).append((index, digest_input_item(item)))
+
+    used_input_indexes: set[int] = set()
+    used_session_indexes: set[int] = set()
+    resolved: list[NestedHistoryOwnedItemRef] = []
+    for owned_item in history_owned_items:
+        digest = owned_item.digest
+        if digest is None and owned_item.run_item is not None:
+            canonical_input = run_item_to_input_item(owned_item.run_item)
+            digest = digest_input_item(canonical_input) if canonical_input is not None else None
+        if digest is None:
+            continue
+
+        input_occurrence = next(
+            (
+                occurrence
+                for occurrence in input_occurrences.get(owned_item.token, [])
+                if occurrence[0] not in used_input_indexes and occurrence[1] == digest
+            ),
+            None,
+        )
+        if input_occurrence is None:
+            continue
+        used_input_indexes.add(input_occurrence[0])
+
+        candidate_indexes = [
+            index
+            for index, session_item in enumerate(session_items)
+            if index not in used_session_indexes
+            and owned_item.run_item is not None
+            and session_item is owned_item.run_item
+            and nested_history_run_item_token(session_item) == owned_item.token
+        ]
+        candidate_indexes.extend(
+            index
+            for index, session_item in enumerate(session_items)
+            if index not in used_session_indexes
+            and index not in candidate_indexes
+            and nested_history_run_item_token(session_item) == owned_item.token
+        )
+        session_index = next(
+            (
+                index
+                for index in candidate_indexes
+                if (
+                    (session_input := run_item_to_input_item(session_items[index])) is not None
+                    and digest_input_item(session_input) == digest
+                )
+            ),
+            None,
+        )
+        if session_index is None:
+            continue
+        used_session_indexes.add(session_index)
+        session_item = session_items[session_index]
+        resolved.append(
+            NestedHistoryOwnedItemRef(
+                session_index=session_index,
+                digest=digest,
+                input_index=input_occurrence[0],
+                token=owned_item.token,
+                run_item=session_item,
+            )
+        )
+    return resolved
+
+
+def reconcile_nested_history_owned_session_item_refs(
+    session_items: Sequence[RunItem],
+    previous_refs: Sequence[NestedHistoryOwnedItemRef],
+    current_input: str | Sequence[TResponseInputItem],
+    history_owned_items: Sequence[NestedHistoryOwnedItem],
+) -> list[NestedHistoryOwnedItemRef]:
+    """Retain surviving ownership and add provenance introduced by a history rewrite."""
+    retained_refs = filter_nested_history_owned_item_refs_for_input(current_input, previous_refs)
+    new_refs = resolve_nested_history_owned_session_item_refs(
+        session_items,
+        current_input,
+        history_owned_items,
+    )
+    retained_set = set(retained_refs)
+    return retained_refs + [item_ref for item_ref in new_refs if item_ref not in retained_set]
 
 
 async def prepare_input_with_session(

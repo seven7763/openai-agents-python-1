@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from typing import Any, cast
 
 import pytest
@@ -362,6 +363,137 @@ def test_fingerprint_input_item_returns_none_when_serialization_fails(
     monkeypatch.setattr(cast(Any, run_items).json, "dumps", _raise_json_error)
 
     assert run_items.fingerprint_input_item({"type": "message", "role": "user"}) is None
+
+
+def test_digest_input_item_is_fixed_size_and_content_opaque() -> None:
+    item = cast(
+        TResponseInputItem,
+        {"type": "message", "role": "assistant", "content": "sensitive-history-content"},
+    )
+
+    digest = run_items.digest_input_item(item)
+
+    assert digest is not None
+    assert len(digest) == 64
+    assert "sensitive-history-content" not in digest
+
+
+def test_nested_history_digest_treats_default_assistant_status_as_equivalent() -> None:
+    without_status = cast(
+        TResponseInputItem,
+        {"type": "message", "role": "assistant", "content": "same"},
+    )
+    with_completed_status = cast(
+        TResponseInputItem,
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "same",
+            "status": "completed",
+        },
+    )
+
+    assert run_items.digest_input_item(without_status) == run_items.digest_input_item(
+        with_completed_status
+    )
+
+
+def test_resumed_input_retains_nested_history_token_until_provider_normalization() -> None:
+    item = cast(TResponseInputItem, {"role": "assistant", "content": "same"})
+    marked = run_items.mark_nested_history_input_item(item, token="owned-token")
+    assert marked is not None
+
+    resumed = run_items.normalize_resumed_input([marked[0]])
+
+    assert isinstance(resumed, list)
+    assert run_items.nested_history_input_item_token(resumed[0]) == "owned-token"
+    provider_items = run_items.normalize_input_items_for_api(resumed)
+    assert run_items.nested_history_input_item_token(provider_items[0]) is None
+
+
+def test_filter_nested_history_owned_refs_requires_the_exact_input_occurrence() -> None:
+    item = cast(TResponseInputItem, {"role": "assistant", "content": "same"})
+    digest = run_items.digest_input_item(item)
+    assert digest is not None
+    marked = run_items.mark_nested_history_input_item(item, token="owned-token")
+    assert marked is not None
+    marked_item, token = marked
+    item_ref = run_items.NestedHistoryOwnedItemRef(
+        session_index=1,
+        digest=digest,
+        input_index=0,
+        token=token,
+    )
+
+    assert run_items.filter_nested_history_owned_item_refs_for_input([item], [item_ref]) == []
+    assert run_items.filter_nested_history_owned_item_refs_for_input(
+        [item, marked_item],
+        [item_ref],
+    ) == [dataclasses.replace(item_ref, input_index=1)]
+
+
+def test_reconcile_nested_history_rewrite_rejects_ambiguous_equal_occurrences() -> None:
+    item = cast(TResponseInputItem, {"role": "assistant", "content": "same"})
+    digest = run_items.digest_input_item(item)
+    assert digest is not None
+    marked = run_items.mark_nested_history_input_item(item, token="owned-token")
+    assert marked is not None
+    marked_item, token = marked
+    item_ref = run_items.NestedHistoryOwnedItemRef(
+        session_index=0,
+        digest=digest,
+        input_index=0,
+        token=token,
+    )
+
+    rewritten, retained = run_items.reconcile_nested_history_owned_input_after_rewrite(
+        [marked_item, item],
+        [
+            cast(
+                TResponseInputItem,
+                {
+                    key: value
+                    for key, value in marked_item.items()
+                    if key != "_agents_nested_history_token"
+                },
+            ),
+            item,
+        ],
+        [item_ref],
+    )
+
+    assert retained == []
+    assert all(run_items.nested_history_input_item_token(entry) is None for entry in rewritten)
+
+
+def test_reconcile_nested_history_rewrite_keeps_fully_owned_equal_occurrences() -> None:
+    item = cast(TResponseInputItem, {"role": "assistant", "content": "same"})
+    digest = run_items.digest_input_item(item)
+    assert digest is not None
+    marked = run_items.mark_nested_history_input_item(item, token="owned-token")
+    assert marked is not None
+    marked_item, token = marked
+    item_refs = [
+        run_items.NestedHistoryOwnedItemRef(
+            session_index=index,
+            digest=digest,
+            input_index=index,
+            token=token,
+        )
+        for index in range(2)
+    ]
+
+    rewritten, retained = run_items.reconcile_nested_history_owned_input_after_rewrite(
+        [marked_item, marked_item],
+        [
+            cast(TResponseInputItem, dict(item)),
+            cast(TResponseInputItem, dict(item)),
+        ],
+        item_refs,
+    )
+
+    assert retained == item_refs
+    assert all(run_items.nested_history_input_item_token(entry) == token for entry in rewritten)
 
 
 def test_strip_metadata_and_reasoning_id_helpers_keep_non_matching_items() -> None:
